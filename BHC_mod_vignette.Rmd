@@ -1,0 +1,253 @@
+---
+title: 'Vignette: Guided Unsupervised Learning for EHR Phenotypes using a Bayesian Latent Class Model'
+author: "Melanie Mayer"
+date: October 23, 2025
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+source("BHC_model_wrapper_funct.R")
+
+expit <- function(x) exp(x)/(1 + exp(x))
+logit <- function(p) log(p / (1 - p))
+```
+
+Electronic health records (EHRs) often contain signals of underlying clinical phenotypes, even when labels are missing. For example, you may know that certain codes or labs are more (or less) likely in a specific subgroup. This vignette shows how to fit a Bayesian latent class model that allows you to encode such knowledge as priors to guide an unsupervised classifier.
+
+For this demonstration, I simulate data consisting of: 
+
+- Confounders: $\mathbf{C} = (C_1, C_2, C_3)$
+- True disease state (latent): $D$
+- Continuous biomarkers from EHR (with missingness): $\mathbf{Y} = (Y_1, Y_2)$
+- EHR codes: $\mathbf{X} = (X_1, X_2, X_3)$
+
+```{r sim_df}
+sim_df <- readRDS("sim_df.Rds")
+
+head(sim_df)
+```
+
+As you can see, many patients don't have recorded value for $X_1$. The model allows continuous EHR values to be missing for patients, and models this missingness as dependent on covariates and the latent class to accommodate for the potential missing-not-at-random (MNAR) patterns common in EHR data. 
+
+## Setting informative priors
+
+The default priors for the model are weakly informative. If one does not implement any informative priors, you'll likely find that the resulting model has poor convergence or, if it does converge, is not very informative. Thus, I highly recommend embedding as much information as one has access to. 
+
+In our simulated data, the code variables are simulated such that they have high sensitivity and specificity for detecting the true latent disease. For example, This $X_1$ was simulated as $X_1\sim Bern(expit(\beta_{0, X_1} + \beta_{D, X_1}*D))$ with a sensitivity and specificity of 0.8 and 0.996, respectively. Resulting in:
+
+- Specificity = $P(X_1 = 0 | D = 0) = 1 - expit(\beta_{0, X_1}) \approx 0.996$
+- Sensitivity = $P(X_1 = 1 | D = 1) = expit(\beta_{0, X_1} + \beta_{D, X_1}) \approx 0.8$
+
+Thus, the resulting coefficients would be $\beta_{0, X_1} = -5.5$ and $\beta_{D, X_1} = 6.9$. If we know that $X_1$ has a sensitivity/specificity around these value, we can pass this information in by setting the coefficients respective priors as:
+
+- $\beta_{0, X_1} \sim N(-5.5, 0.1)$
+- $\beta_{D, X_1} \sim N(6.9, 0.1)$
+
+These parameters can be accessed within the model as a matrix of coefficients for the $K = 3$ code variables:
+
+$$ betas\_codes = 
+\begin{bmatrix} 
+\beta_{0, X_1}  & \beta_{D, X_1} \\ 
+\beta_{0, X_2}  & \beta_{D, X_2} \\ 
+\beta_{0, X_3}  & \beta_{D, X_3} \\ 
+\end{bmatrix}$$
+
+The priors have the same format, such that we can specify the priors as follows:
+
+```{r}
+betas_codes_mean = matrix(c(-5.5, 6.9, 
+                            0, 0,
+                            0, 0),
+                          ncol = 2, byrow = T)
+
+betas_codes_mean
+
+betas_codes_sd = matrix(c(0.1, 0.1, 
+                          1, 1,
+                          1, 1),
+                        ncol = 2, byrow = T)
+
+betas_codes_sd
+```
+
+Note that the order depends on the order in which you are passing in the data to the model, where the top row serves as the priors for the first code, and so on. We can then pass in a list of specified priors through the "priors" argument. We run this model as follows:
+
+```{r run_mod, eval=T, cache=T, echo=T, results='hide', warning=F, message=F}
+mod1 <- BHC_mod(X = select(sim_df, C1, C2, C3),
+                codes = select(sim_df, code1, code2, code3),
+                Y_miss = select(sim_df, X1, X2),
+                priors = list(betas_codes_mean = betas_codes_mean,
+                              betas_codes_sd = betas_codes_sd),
+                iter_sampling = 400,
+                iter_warmup = 200)
+```
+
+For conciseness, I won't go into full details on diagnostics here. However, after fitting, one should always assess if there was good mixing and convergence via tools such as trace-plots, R-hat statistic, and effective sample size (ESS). I link some documents on how to diagnose and resolve convergence problems for Stan models at the bottom of this document, though many are out there.
+
+```{r convergence, eval = T, cache = T}
+mod1_fit <- mod1$fit
+
+print(mod1_fit, pars=c("beta0", "betas", 
+                       "betas_codes", "betas_missing",
+                       "betas_Y_miss", "Y_miss_sigma",
+                       "betas_codes"), 
+      probs=c(.1,.5,.9))
+
+traceplot(mod1_fit, pars = c("betas_codes"), 
+          inc_warmup = TRUE, 
+          nrow = 3)
+
+traceplot(mod1_fit, pars = c("betas_Y_miss"), 
+          inc_warmup = TRUE, 
+          nrow = 3)
+```
+
+Our model appears to be converging and mixing well. We can then explore model results, for example we can assess how well we are able to predict latent class membership.
+
+```{r ecplore, eval = T, cache = T}
+#Get patient level probabilities of belonging to latent class
+post_pD <- apply(extract(mod1_fit)$pD_post, 2, mean)
+
+#Look at posterior distribution of these probabilities
+summary(post_pD)
+
+#look at concordance with true latent state in simulated data
+table(ifelse(post_pD > 0.5, "Yes", "No"), sim_df$D)
+```
+
+## Setting boundaries on model parameters
+
+Separate from setting priors, one may be interested in restricting the allowable range for a specific parameter. For example, suppose we don't actually know the specificity of a code but we do have an idea of the range of possible values they could take. We can set boundaries on the parameters to reflect these beliefs. 
+
+In our simulated data, $X_2$ has a specificity of 0.922. Suppose we don't know it's exact value but do have reason to believe that $X_2$ does a good job at identifying true negatives (high specificity). We may choose to constrain the range of possible specificity to be on $(0.9, 0.999)$. It follows that:
+
+- Specificity: $0.9 < 1 - expit(\beta_{0, X_2}) < 0.999 \rightarrow -9.21 < \beta_{0, X_2} < -2.197$ 
+
+As with the "priors" argument, there is a "ranges" argument with the same format where one can specify any lower or upper limits one wishes to impose on a parameter, as shown below. 
+
+```{r set_ranges}
+betas_codes_lower = matrix(c(-10, -10, 
+                             -9.2, -10, 
+                             -10, -10),
+                          ncol = 2, byrow = T)
+
+betas_codes_lower
+
+betas_codes_upper = matrix(c(10, 10, 
+                             -2.197, 10, 
+                             10, 10),
+                          ncol = 2, byrow = T)
+
+betas_codes_upper
+```
+
+
+```{r run_mod2, eval=T, cache=T, echo=T, results='hide', warning=F, message=F}
+mod2 <- BHC_mod(X = select(sim_df, C1, C2, C3),
+                codes = select(sim_df, code1, code2, code3),
+                Y_miss = select(sim_df, X1, X2),
+                ranges = list(betas_codes_lower = betas_codes_lower,
+                              betas_codes_upper = betas_codes_upper),
+                iter_sampling = 400,
+                iter_warmup = 200)
+
+mod2_fit <- mod2$fit
+```
+
+
+```{r mod2_convergence, eval=T, cache=T, echo=T}
+traceplot(mod2_fit, pars = c("betas"), 
+          inc_warmup = TRUE, 
+          nrow = 3)
+
+traceplot(mod2_fit, pars = c("betas_codes"), 
+          inc_warmup = TRUE, 
+          nrow = 3)
+
+post_pD_mod2 <- apply(extract(mod2_fit)$pD_post, 2, mean)
+table(ifelse(post_pD_mod2 > 0.5, "Yes", "No"), sim_df$D)
+```
+
+We can look into the posterior distribution for the specificity of $X_2$:
+
+```{r mod2_explore, eval=T, cache=T, echo=T}
+spec_X2_posterior <- 1 - expit(extract(mod2_fit)$betas_codes[,2,1])
+hist(spec_X2_posterior, 
+     main = "Posterior Distribution of Specificity for X2",
+     xlab = "")
+
+summary(spec_X2_posterior)
+```
+
+We see that the range is restricted to be above 0.9, as we had imposed. Moreover, we see that it is ceneted around 0.92, similar to the truth given how we simulated the data.
+
+## Specifying sensitivity and specificity
+
+Although there are other motivations for bounding parameters, specificity- and sensitivity-based constraints are especially common. Thus, instead of restricting the range of select parameters, we can directly restrict the range of a code's sensitivity and specificity. For example, consider that we want to impose the following constraints: 
+
+- $X_1$ sensitivity to (0.7, 0.9) and specificity of to (0.9, 0.999)
+- $X_2$ sensitivity to (0.35, 0.65) and specificity of to (0.9, 0.999)
+- $X_3$ sensitivity to (0.1, 0.3) and specificity of to (0.9, 0.999)
+
+One can specify the argument "sens_spec = T" and then embed the constraints directly into the specifications for the model:
+
+```{r run_mod3, eval=T, cache=T, echo=T, results='hide', warning=F, message=F}
+spec_codes_lower <- c(0.9, 0.9, 0.9)
+spec_codes_upper <- c(0.999, 0.999, 0.999)
+sens_codes_lower <- c(0.7, 0.35, 0.1)
+sens_codes_upper <- c(0.9, 0.65, 0.3)
+
+mod3 <- BHC_mod(X = select(sim_df, C1, C2, C3),
+                codes = select(sim_df, code1, code2, code3),
+                Y_miss = select(sim_df, X1, X2),
+                sens_spec = T,
+                ranges = list(spec_codes_lower = spec_codes_lower,
+                              sens_codes_lower = sens_codes_lower,
+                              spec_codes_upper = spec_codes_upper,
+                              sens_codes_upper = sens_codes_upper),
+                iter_warmup = 200,
+                iter_sampling = 400) 
+```
+
+
+```{r mod3_convergence, eval=T, cache=T, echo=T}
+mod3_fit <- mod3$fit
+
+traceplot(mod3_fit, pars = c("betas_missing"), 
+          inc_warmup = TRUE, 
+          nrow = 3)
+
+traceplot(mod3_fit, pars = c("spec_codes"), 
+          inc_warmup = TRUE, 
+          nrow = 3)
+
+traceplot(mod3_fit, pars = c("sens_codes"), 
+          inc_warmup = TRUE, 
+          nrow = 3)
+
+
+post_pD_mod3 <- apply(extract(mod3_fit)$pD_post, 2, mean)
+
+table(ifelse(post_pD_mod3 > 0.5, "Yes", "No"), sim_df$D)
+```
+
+In the trace plots we see that sensitivity and specificity are restricted as expected, and we see a slight improvement in the model's performance in terms of correctly classifying patients. 
+
+## Links
+
+**Model Details:**
+
+Hubbard RA, Huang J, Harton J, Oganisian A, Choi G, Utidjian L, Eneli I, Bailey LC, Chen Y. A Bayesian latent class approach for EHR-based phenotyping. Stat Med. 2019 Jan 15;38(1):74-87. doi: 10.1002/sim.7953. Epub 2018 Sep 3. Erratum in: Stat Med. 2020 Jan 30;39(2):205. doi: 10.1002/sim.8436. PMID: 30252148; PMCID: PMC6519239.
+
+**Diagnostics:**
+
+https://mc-stan.org/learn-stan/diagnostics-warnings.html
+
+https://cran.r-project.org/web/packages/bayesplot/vignettes/visual-mcmc-diagnostics.html
+
+
+
+
+
+
